@@ -20,7 +20,7 @@
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/hid/input_system.h"
-#include "xenia/kernel/ac6_fullres_effects.h"
+#include "xenia/kernel/ac6_patches.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
@@ -708,7 +708,7 @@ X_RESULT KernelState::FinishLoadingUserModule(
   module->Dump();
   emulator_->patcher()->ApplyPatchesForTitle(memory_, module->title_id(),
                                              module->hash());
-  ApplyAc6FullresEffects(this, module->title_id(), module->xex_module());
+  ApplyAc6Patches(this, module->title_id(), module->xex_module());
   emulator_->on_patch_apply();
   if (module->xex_module()) {
     module->xex_module()->Precompile();

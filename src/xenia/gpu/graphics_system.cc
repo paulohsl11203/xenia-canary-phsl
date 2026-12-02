@@ -19,6 +19,7 @@
 #include "xenia/base/threading.h"
 #include "xenia/base/utf8.h"
 #include "xenia/config.h"
+#include "xenia/gpu/ac6_frame_pacing.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/kernel/kernel_state.h"
@@ -155,21 +156,38 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
       kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
           kernel_state_, 128 * 1024, 0,
           [this]() {
-            uint64_t normalized_framerate_limit =
-                std::max<uint64_t>(0, cvars::framerate_limit);
+            uint64_t normalized_framerate_limit = 0;
+            double vsync_duration_d = 1.0;
+            // Recalculated every vblank, as the rate may change dynamically
+            // (ac6_dynamic_vblank).
+            auto update_vblank_rate = [&]() {
+              normalized_framerate_limit =
+                  std::max<uint64_t>(0, cvars::framerate_limit);
 
-            // If VSYNC is enabled, but frames are not limited,
-            // lock framerate at default value of 60
-            if (normalized_framerate_limit == 0 && cvars::vsync) {
-              normalized_framerate_limit = 60;
-            }
+              // If VSYNC is enabled, but frames are not limited,
+              // lock framerate at default value of 60
+              if (normalized_framerate_limit == 0 && cvars::vsync) {
+                normalized_framerate_limit = 60;
+              }
 
-            const double vsync_duration_d =
-                cvars::vsync
-                    ? std::max<double>(5.0,
-                                       1000.0 / static_cast<double>(
-                                                    normalized_framerate_limit))
-                    : 1.0;
+              // Ace Combat 6: only run a raised vblank rate during gameplay,
+              // keep the native 60 Hz for vblank-paced content (movies,
+              // cutscenes, briefings).
+              if (cvars::ac6_dynamic_vblank &&
+                  (normalized_framerate_limit == 0 ||
+                   normalized_framerate_limit > ac6::kNativeVblankRate) &&
+                  !ac6::IsGameplayActive()) {
+                normalized_framerate_limit = ac6::kNativeVblankRate;
+              }
+
+              vsync_duration_d =
+                  cvars::vsync
+                      ? std::max<double>(
+                            5.0, 1000.0 / static_cast<double>(
+                                              normalized_framerate_limit))
+                      : 1.0;
+            };
+            update_vblank_rate();
             uint64_t last_frame_time = Clock::QueryGuestTickCount();
             // Deadline the Linux branch paces to, and the most lateness it
             // will try to make up before giving the missed beats up.
@@ -189,6 +207,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 
             while (frame_limiter_worker_running_) {
               ClearStaleFrameRate();
+              update_vblank_rate();
 
               // If there is no title running then there is no need for guest
               // frame limiter thread.

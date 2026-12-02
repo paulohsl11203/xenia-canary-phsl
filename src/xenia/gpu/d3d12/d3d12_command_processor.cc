@@ -21,6 +21,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/emulator.h"
+#include "xenia/gpu/ac6_frame_pacing.h"
 #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
 #include "xenia/gpu/d3d12/d3d12_shader.h"
 #include "xenia/gpu/draw_util.h"
@@ -2768,6 +2769,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       pixel_shader && (pixel_shader->memexport_eM_written() != 0);
   const bool memexport_used = memexport_used_vertex || memexport_used_pixel;
 
+  if (cvars::ac6_dynamic_vblank && pixel_shader &&
+      pixel_shader->ucode_data_hash() == ac6::kWorldCompositorPixelShaderHash) {
+    ac6::NotifyWorldCompositorDraw();
+  }
   if (cvars::ac6_fullres_effects) {
     Ac6CropCompositorMask(
         &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);

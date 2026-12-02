@@ -209,3 +209,10 @@ DEFINE_bool(ac6_ground_fix, false,
             "AC6Recomp as vfetch_index_rounding_bias). Direct3D 12 only. Only "
             "enable it for Ace Combat 6 - might cause issues in other titles.",
             "GPU");
+DEFINE_bool(ac6_dynamic_vblank, false,
+            "Ace Combat 6: with framerate_limit above 60 (to run the game at "
+            "60 fps), use the raised rate only during gameplay, and the native "
+            "60 Hz in menus, movies, in-engine cutscenes and mission briefings "
+            "/ debriefings, so they play at the right speed instead of too "
+            "fast. Direct3D 12 only. Only enable it for Ace Combat 6.",
+            "GPU");

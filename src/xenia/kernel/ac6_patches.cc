@@ -23,7 +23,7 @@
 // The draw-time parts (silhouette downscaler target and mask crop) are in the
 // Direct3D 12 command processor.
 
-#include "xenia/kernel/ac6_fullres_effects.h"
+#include "xenia/kernel/ac6_patches.h"
 
 #include <atomic>
 #include <cstddef>
@@ -35,10 +35,12 @@
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/xex_module.h"
+#include "xenia/gpu/ac6_frame_pacing.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/memory.h"
 
 DECLARE_bool(ac6_fullres_effects);
+DECLARE_bool(ac6_dynamic_vblank);
 
 namespace xe {
 namespace kernel {
@@ -58,6 +60,15 @@ enum class SiteKind {
   // Redirect a function pointer (virtual table entry) to one of the stubs.
   kPtrViewObject1Stub,
   kPtrViewObject2Stub,
+  kPtrCinematicDdStub,
+  kPtrCinematicEmStub,
+};
+
+enum class Feature {
+  // ac6_fullres_effects.
+  kFullresEffects,
+  // ac6_dynamic_vblank.
+  kDynamicVblank,
 };
 
 struct Site {
@@ -65,6 +76,7 @@ struct Site {
   uint32_t expected;
   uint32_t replacement;
   SiteKind kind;
+  Feature feature = Feature::kFullresEffects;
 };
 
 struct GameVersion {
@@ -74,6 +86,10 @@ struct GameVersion {
   // The orchestrator's view builder methods.
   uint32_t view_object_1;
   uint32_t view_object_2;
+  // The in-engine cutscene managers' per-frame Exec (CAce6DemoManager and
+  // CX360DemoManagerEM), which only run while a cutscene plays.
+  uint32_t cinematic_dd;
+  uint32_t cinematic_em;
   // Free (zero) space after the code section for the three stubs, 8 bytes
   // each.
   uint32_t stubs;
@@ -114,6 +130,11 @@ constexpr Site kTitleUpdateSites[] = {
     {0x823498E0, 0x480079C9, 0, SiteKind::kBlViewObject1Stub},
     {0x82086618, 0x823512A8, 0, SiteKind::kPtrViewObject1Stub},
     {0x82086620, 0x82351340, 0, SiteKind::kPtrViewObject2Stub},
+    // Cutscene manager virtual tables.
+    {0x82063010, 0x82184840, 0, SiteKind::kPtrCinematicDdStub,
+     Feature::kDynamicVblank},
+    {0x82063168, 0x82185AE8, 0, SiteKind::kPtrCinematicEmStub,
+     Feature::kDynamicVblank},
 };
 
 constexpr Site kDiscSites[] = {
@@ -140,21 +161,27 @@ constexpr Site kDiscSites[] = {
     {0x82346FB8, 0x48007951, 0, SiteKind::kBlViewObject1Stub},
     {0x82086398, 0x8234E908, 0, SiteKind::kPtrViewObject1Stub},
     {0x820863A0, 0x8234E9A0, 0, SiteKind::kPtrViewObject2Stub},
+    {0x82062F50, 0x82184460, 0, SiteKind::kPtrCinematicDdStub,
+     Feature::kDynamicVblank},
+    {0x820630A8, 0x821856F8, 0, SiteKind::kPtrCinematicEmStub,
+     Feature::kDynamicVblank},
 };
 
 constexpr GameVersion kGameVersions[] = {
-    {"title update", 0x821DDB08, 0x823512A8, 0x82351340, 0x823D9BD0,
-     kTitleUpdateSites, sizeof(kTitleUpdateSites) / sizeof(Site)},
-    {"disc", 0x821DD028, 0x8234E908, 0x8234E9A0, 0x823D0C70, kDiscSites,
-     sizeof(kDiscSites) / sizeof(Site)},
+    {"title update", 0x821DDB08, 0x823512A8, 0x82351340, 0x82184840, 0x82185AE8,
+     0x823D9BD0, kTitleUpdateSites, sizeof(kTitleUpdateSites) / sizeof(Site)},
+    {"disc", 0x821DD028, 0x8234E908, 0x8234E9A0, 0x82184460, 0x821856F8,
+     0x823D0C70, kDiscSites, sizeof(kDiscSites) / sizeof(Site)},
 };
 
 constexpr uint32_t kStubSize = 8;
-constexpr uint32_t kStubCount = 3;
+constexpr uint32_t kStubCount = 5;
 
 std::atomic<uint32_t> g_set_viewport{0};
 std::atomic<uint32_t> g_view_object_1{0};
 std::atomic<uint32_t> g_view_object_2{0};
+std::atomic<uint32_t> g_cinematic_dd{0};
+std::atomic<uint32_t> g_cinematic_em{0};
 
 #define AC6_FX_LOG_ONCE(...)                 \
   do {                                       \
@@ -273,6 +300,20 @@ void ViewObject2Hook(cpu::ppc::PPCContext* ppc_context,
   CallOriginal(ppc_context, kernel_state, g_view_object_2.load());
 }
 
+// An in-engine cutscene ticked this frame - keep the native vblank rate while
+// it plays (ac6_dynamic_vblank), so it doesn't run too fast.
+void CinematicDdHook(cpu::ppc::PPCContext* ppc_context,
+                     KernelState* kernel_state) {
+  gpu::ac6::NotifyCinematicTick();
+  CallOriginal(ppc_context, kernel_state, g_cinematic_dd.load());
+}
+
+void CinematicEmHook(cpu::ppc::PPCContext* ppc_context,
+                     KernelState* kernel_state) {
+  gpu::ac6::NotifyCinematicTick();
+  CallOriginal(ppc_context, kernel_state, g_cinematic_em.load());
+}
+
 uint32_t EncodeBl(uint32_t from, uint32_t to) {
   return 0x48000001 | ((to - from) & 0x03FFFFFC);
 }
@@ -296,9 +337,12 @@ bool InstallStub(Memory* memory, cpu::XexModule* xex_module, uint32_t address,
 
 }  // namespace
 
-void ApplyAc6FullresEffects(KernelState* kernel_state, uint32_t title_id,
-                            cpu::XexModule* xex_module) {
-  if (!cvars::ac6_fullres_effects || title_id != kAc6TitleId || !xex_module) {
+void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
+                     cpu::XexModule* xex_module) {
+  bool fullres_effects = cvars::ac6_fullres_effects;
+  bool dynamic_vblank = cvars::ac6_dynamic_vblank;
+  if ((!fullres_effects && !dynamic_vblank) || title_id != kAc6TitleId ||
+      !xex_module) {
     return;
   }
   Memory* memory = kernel_state->memory();
@@ -319,22 +363,36 @@ void ApplyAc6FullresEffects(KernelState* kernel_state, uint32_t title_id,
     }
   }
   if (!version) {
-    XELOGW(
-        "AC6 full-res effects: unrecognized executable version - not "
-        "applied");
+    XELOGW("AC6 patches: unrecognized executable version - not applied");
     return;
   }
 
   g_set_viewport = version->set_viewport;
   g_view_object_1 = version->view_object_1;
   g_view_object_2 = version->view_object_2;
+  g_cinematic_dd = version->cinematic_dd;
+  g_cinematic_em = version->cinematic_em;
   uint32_t viewport_stub = version->stubs;
   uint32_t view_object_1_stub = version->stubs + kStubSize;
   uint32_t view_object_2_stub = version->stubs + kStubSize * 2;
-  if (!InstallStub(memory, xex_module, viewport_stub, ViewportHook) ||
-      !InstallStub(memory, xex_module, view_object_1_stub, ViewObject1Hook) ||
-      !InstallStub(memory, xex_module, view_object_2_stub, ViewObject2Hook)) {
-    XELOGE("AC6 full-res effects: failed to install the hooks - not applied");
+  uint32_t cinematic_dd_stub = version->stubs + kStubSize * 3;
+  uint32_t cinematic_em_stub = version->stubs + kStubSize * 4;
+  bool stubs_installed = true;
+  if (fullres_effects) {
+    stubs_installed =
+        stubs_installed &&
+        InstallStub(memory, xex_module, viewport_stub, ViewportHook) &&
+        InstallStub(memory, xex_module, view_object_1_stub, ViewObject1Hook) &&
+        InstallStub(memory, xex_module, view_object_2_stub, ViewObject2Hook);
+  }
+  if (dynamic_vblank) {
+    stubs_installed =
+        stubs_installed &&
+        InstallStub(memory, xex_module, cinematic_dd_stub, CinematicDdHook) &&
+        InstallStub(memory, xex_module, cinematic_em_stub, CinematicEmHook);
+  }
+  if (!stubs_installed) {
+    XELOGE("AC6 patches: failed to install the hooks - not applied");
     for (uint32_t i = 0; i < kStubSize * kStubCount / 4; ++i) {
       PatchGuestU32(memory, version->stubs + i * 4, 0);
     }
@@ -343,6 +401,11 @@ void ApplyAc6FullresEffects(KernelState* kernel_state, uint32_t title_id,
 
   for (size_t i = 0; i < version->site_count; ++i) {
     const Site& site = version->sites[i];
+    bool enabled = site.feature == Feature::kFullresEffects ? fullres_effects
+                                                            : dynamic_vblank;
+    if (!enabled) {
+      continue;
+    }
     switch (site.kind) {
       case SiteKind::kWord:
         PatchGuestU32(memory, site.address, site.replacement);
@@ -363,9 +426,18 @@ void ApplyAc6FullresEffects(KernelState* kernel_state, uint32_t title_id,
       case SiteKind::kPtrViewObject2Stub:
         PatchGuestU32(memory, site.address, view_object_2_stub);
         break;
+      case SiteKind::kPtrCinematicDdStub:
+        PatchGuestU32(memory, site.address, cinematic_dd_stub);
+        break;
+      case SiteKind::kPtrCinematicEmStub:
+        PatchGuestU32(memory, site.address, cinematic_em_stub);
+        break;
     }
   }
-  XELOGI("AC6 full-res effects: applied ({} executable)", version->name);
+  XELOGI(
+      "AC6 patches: applied to the {} executable (full-res effects: {}, "
+      "dynamic vblank: {})",
+      version->name, fullres_effects, dynamic_vblank);
 }
 
 }  // namespace kernel
