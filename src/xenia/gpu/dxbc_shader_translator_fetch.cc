@@ -158,6 +158,13 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
         if (instr.attributes.is_index_rounded) {
           a_.OpAdd(address_dest, index_operand, dxbc::Src::LF(0.5f));
           a_.OpRoundNI(address_dest, address_src);
+        } else if (cvars::ac6_ground_fix) {
+          // Ace Combat 6 (as AC6Recomp's vfetch_index_rounding_bias): nudge
+          // vertex indices computed with an approximate reciprocal that land
+          // just below the intended integer, which otherwise fetch the wrong
+          // vertex and draw black triangles on the ground.
+          a_.OpAdd(address_dest, index_operand, dxbc::Src::LF(0.00025f));
+          a_.OpRoundNI(address_dest, address_src);
         } else {
           a_.OpRoundNI(address_dest, index_operand);
         }
