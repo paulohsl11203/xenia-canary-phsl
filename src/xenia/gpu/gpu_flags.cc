@@ -195,3 +195,11 @@ DEFINE_bool(ac6_scale_texture_weights, false,
             "scale above 1x. Requires draw_resolution_scaled_texture_offsets. "
             "Requires a restart.",
             "GPU");
+DEFINE_bool(ac6_fullres_effects, false,
+            "Ace Combat 6: draw the clouds, smoke and explosions at the scene "
+            "resolution (1280x720 before resolution scaling) instead of the "
+            "half resolution the game uses, so they stop looking blocky next "
+            "to the world at draw resolution scale above 1x. Changes the game "
+            "code - only enable it for Ace Combat 6. Direct3D 12 only. "
+            "Requires a restart.",
+            "GPU");

@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -48,6 +49,82 @@ DECLARE_bool(readback_resolve_half_pixel_offset);
 namespace xe {
 namespace gpu {
 namespace d3d12 {
+
+namespace {
+
+// Ace Combat 6 full-res effects (ac6_fullres_effects, see
+// xenia/kernel/ac6_fullres_effects.cc), the draw-time parts ported from
+// AC6Recomp.
+
+// The 2:1 silhouette downscaler (pixel shader 8EE463763E880F35) samples
+// 2 * position from its full-res input. With the effects buffers doubled, its
+// target is 1280 wide, so it would read 0...2560 from a 1280-wide input and
+// wrap into 2x2 ghost copies - restore just this draw's target to 640 wide.
+void Ac6FixDownscalerDraw(uint64_t pixel_shader_hash, uint32_t* surface_info,
+                          uint32_t* viewport_x_scale,
+                          uint32_t* viewport_y_scale,
+                          uint32_t* viewport_x_offset,
+                          uint32_t* viewport_y_offset) {
+  if (pixel_shader_hash != UINT64_C(0x8EE463763E880F35)) {
+    return;
+  }
+  uint32_t pitch = *surface_info & 0x3FFF;
+  if (pitch <= 640) {
+    return;
+  }
+  *surface_info = (*surface_info & ~uint32_t(0x3FFF)) | (pitch / 2);
+  auto halve = [](uint32_t* register_value) {
+    float value;
+    std::memcpy(&value, register_value, sizeof(value));
+    value *= 0.5f;
+    std::memcpy(register_value, &value, sizeof(value));
+  };
+  halve(viewport_x_scale);
+  halve(viewport_y_scale);
+  halve(viewport_x_offset);
+  halve(viewport_y_offset);
+}
+
+// The silhouette mask is the only texture the cloud draws bind at both fetch
+// slots 2 and 13 with the same base (detected from that signature). Only its
+// 640x360 quarter is filled, so crop its fetch constant to 640x360 wherever
+// it's read.
+void Ac6CropCompositorMask(uint32_t* fetch_constants) {
+  static std::atomic<uint32_t> mask_base{0};
+  {
+    const uint32_t* f2 = &fetch_constants[2 * 6];
+    const uint32_t* f13 = &fetch_constants[13 * 6];
+    if ((f2[0] & 0x3) == 2 && (f13[0] & 0x3) == 2 && (f2[1] & 0x3F) == 6) {
+      uint32_t base_2 = ((f2[1] >> 12) << 12) & 0x1FFFFFFF;
+      uint32_t base_13 = ((f13[1] >> 12) << 12) & 0x1FFFFFFF;
+      uint32_t width_2 = (f2[2] & 0x1FFF) + 1;
+      if (base_2 && base_2 == base_13 && width_2 >= 1000) {
+        mask_base.store(base_2, std::memory_order_relaxed);
+      }
+    }
+  }
+  uint32_t mask = mask_base.load(std::memory_order_relaxed);
+  if (!mask) {
+    return;
+  }
+  for (uint32_t i = 0; i < 32; ++i) {
+    uint32_t* fetch = &fetch_constants[i * 6];
+    if ((fetch[0] & 0x3) != 2) {
+      continue;
+    }
+    uint32_t base = ((fetch[1] >> 12) << 12) & 0x1FFFFFFF;
+    if (base != mask) {
+      continue;
+    }
+    if ((fetch[2] & 0x1FFF) + 1 >= 1000) {
+      // size_2d: width - 1 (bits 0:12), height - 1 (bits 13:25).
+      fetch[2] = (fetch[2] & 0xFC000000) | ((640 - 1) & 0x1FFF) |
+                 (((360 - 1) & 0x1FFF) << 13);
+    }
+  }
+}
+
+}  // namespace
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -2690,6 +2767,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   const bool memexport_used_pixel =
       pixel_shader && (pixel_shader->memexport_eM_written() != 0);
   const bool memexport_used = memexport_used_vertex || memexport_used_pixel;
+
+  if (cvars::ac6_fullres_effects) {
+    Ac6CropCompositorMask(
+        &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+    Ac6FixDownscalerDraw(
+        pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+        &register_file_->values[XE_GPU_REG_RB_SURFACE_INFO],
+        &register_file_->values[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+        &register_file_->values[XE_GPU_REG_PA_CL_VPORT_YSCALE],
+        &register_file_->values[XE_GPU_REG_PA_CL_VPORT_XOFFSET],
+        &register_file_->values[XE_GPU_REG_PA_CL_VPORT_YOFFSET]);
+  }
 
   // A draw contributing to its VIZ ID without the kill bit counts
   // at hi-Z before the pixel shader can reject anything.
