@@ -8,6 +8,7 @@
 */
 
 #include "xenia/apu/xma_context_new.h"
+#include "xenia/apu/apu_flags.h"
 #include "xenia/apu/xma_helpers.h"
 
 #include "xenia/base/logging.h"
@@ -421,7 +422,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   // Each pass decodes the loop end frame before jumping back to loop_start,
   // so UpdateLoopStatus runs after it is decoded.
   bool is_loop_end_frame = false;
-  if (data->loop_count > 0) {
+  if (data->loop_count > 0 && HasLoopWindow(data)) {
     const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
     is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
   }
@@ -600,10 +601,21 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
   PrepareDecoder(data->sample_rate, bool(data->is_stereo));
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  if (DecodePacket(av_context_, av_packet_, av_frame_)) {
+  const bool frame_decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+  if (frame_decoded) {
     // dump_raw(av_frame_, id());
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data),
                  bool(data->is_stereo), raw_frame_.data());
+  } else if (cvars::ac6_audio_fixes) {
+    // A frame the decoder rejects still occupies a whole frame of the
+    // stream's timeline, and the read offset moves past it either way.
+    // Dropping it shortens this stream by a frame, which offsets it from the
+    // other streams of a multi-stream voice (AC6's cutscene premixes) and
+    // combs the mix. Deliver it as silence instead (raw_frame_ is zeroed
+    // above).
+    XELOGAPU("XmaContext {}: Undecodable frame - emitting silence", id());
+  }
+  if (frame_decoded || cvars::ac6_audio_fixes) {
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
 
     // Loop end: limit output to subframes 0..loop_subframe_end.
@@ -710,8 +722,17 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
 //  Frame & Packet searching methods
 
+bool XmaContextNew::HasLoopWindow(const XMA_CONTEXT_DATA* data) {
+  // With ac6_audio_fixes, only treat a loop with its start before its end as
+  // real. With loop_start >= loop_end, both clamp to the first frame's
+  // offset, so the first frame of the stream is taken as the loop end and
+  // repeated for every remaining loop - endlessly with loop_count 255,
+  // making a buzzing sound (Ace Combat 6, AC6Recomp's loop guards).
+  return !cvars::ac6_audio_fixes || data->loop_start < data->loop_end;
+}
+
 void XmaContextNew::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
-  if (data->loop_count == 0) {
+  if (data->loop_count == 0 || !HasLoopWindow(data)) {
     return;
   }
 

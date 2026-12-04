@@ -13,4 +13,6 @@
 #include "xenia/base/cvar.h"
 DECLARE_bool(mute)
 
+    DECLARE_bool(ac6_audio_fixes)
+
 #endif  // XENIA_APU_APU_FLAGS_H_
