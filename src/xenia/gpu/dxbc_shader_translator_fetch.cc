@@ -829,6 +829,19 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
           : instr.dimension;
 
   // Whether to use gradients (implicit or explicit) for LOD calculation.
+  // See ac6_fix_water_line: use the prologue-computed gradients for this
+  // fetch if its coordinates are read straight from the guest register that
+  // the hoisted interpolator was loaded into - anything else and the gradients
+  // would not correspond to the coordinates.
+  bool use_hoisted_gradients =
+      is_pixel_shader() && system_temp_hoisted_grad_h_ != UINT32_MAX &&
+      hoisted_gradient_interpolator_ != UINT32_MAX &&
+      instr.dimension != xenos::FetchOpDimension::k1D &&
+      instr.operands[0].storage_source == InstructionStorageSource::kRegister &&
+      instr.operands[0].storage_addressing_mode ==
+          InstructionStorageAddressingMode::kAbsolute &&
+      instr.operands[0].storage_index == hoisted_gradient_interpolator_;
+
   bool use_computed_lod =
       instr.attributes.use_computed_lod &&
       (is_pixel_shader() || instr.attributes.use_register_gradients);
@@ -2129,6 +2142,29 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                        dxbc::Src::R(size_and_is_3d_temp, dxbc::Src::kZZZZ));
               a_.OpEndIf();
             }
+          } else if (use_hoisted_gradients) {
+            // This fetch is inside translated guest control flow, where DXBC
+            // derivatives are undefined - a quad pixel that did not enter the
+            // block holds a stale coordinate, so the gradient collapses, the
+            // LOD goes to negative infinity and the fetch clamps to the finest
+            // mip (lines across AC6's ocean). On Xenos, the guest's
+            // predication and jumps still let every pixel of the quad run, so
+            // use the gradients taken in the prologue, swizzled the way the
+            // coordinate operand is.
+            for (uint32_t i = 0; i < grad_component_count; ++i) {
+              uint32_t component = uint32_t(instr.operands[0].GetComponent(i)) -
+                                   uint32_t(SwizzleSource::kX);
+              a_.OpMov(
+                  dxbc::Dest::R(grad_h_lod_temp, 1 << i),
+                  dxbc::Src::R(system_temp_hoisted_grad_h_).Select(component));
+              a_.OpMov(
+                  dxbc::Dest::R(grad_v_temp, 1 << i),
+                  dxbc::Src::R(system_temp_hoisted_grad_v_).Select(component));
+            }
+            a_.OpMul(dxbc::Dest::R(grad_h_lod_temp, grad_mask),
+                     dxbc::Src::R(grad_h_lod_temp), lod_src);
+            a_.OpMul(dxbc::Dest::R(grad_v_temp, grad_mask),
+                     dxbc::Src::R(grad_v_temp), lod_src);
           } else {
             // Coarse is according to the Direct3D 11.3 specification.
             // For 1D textures, this computes gradients from the remapped

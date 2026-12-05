@@ -218,3 +218,24 @@ DEFINE_bool(ac6_dynamic_vblank, false,
             "/ debriefings, so they play at the right speed instead of too "
             "fast. Direct3D 12 only. Only enable it for Ace Combat 6.",
             "GPU");
+DEFINE_bool(ac6_fix_water_line, false,
+            "Ace Combat 6: fix the lines across open water seen at a grazing "
+            "angle, by computing the ocean texture gradients where they are "
+            "well-defined (from AC6Recomp). Direct3D 12 only. Experimental.",
+            "GPU");
+DEFINE_bool(ac6_flare_drop_quad2, false,
+            "Ace Combat 6: fix the faint rectangle around the sun by culling "
+            "the lens flare's spurious second billboard (from AC6Recomp). "
+            "Direct3D 12 only. Experimental.",
+            "GPU");
+DEFINE_bool(
+    ac6_effect_mode_fix, false,
+    "Ace Combat 6: fix the one-frame flicker of the clouds, afterburner "
+    "and light sprites under CPU load, by giving each effect job the "
+    "mode it was submitted with (from AC6Recomp). Experimental.",
+    "GPU");
+DEFINE_bool(ac6_cutscene_resync, false,
+            "Ace Combat 6: keep in-engine cutscenes locked to their audio "
+            "after a hitch, by letting the cutscene timeline catch up (a "
+            "bounded frame skip, from AC6Recomp). Experimental.",
+            "GPU");

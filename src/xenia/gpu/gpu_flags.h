@@ -77,6 +77,14 @@ DECLARE_bool(ac6_ground_fix);
 
 DECLARE_bool(ac6_dynamic_vblank);
 
+DECLARE_bool(ac6_fix_water_line);
+
+DECLARE_bool(ac6_flare_drop_quad2);
+
+DECLARE_bool(ac6_effect_mode_fix);
+
+DECLARE_bool(ac6_cutscene_resync);
+
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
 
 #endif  // XENIA_GPU_GPU_FLAGS_H_

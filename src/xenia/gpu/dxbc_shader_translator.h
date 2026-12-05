@@ -1253,6 +1253,17 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // alpha test, alpha to coverage, exponent bias, gamma, and also for ROV
   // writing).
   uint32_t system_temps_color_[4];
+  // Screen-space gradients of one interpolator, computed in the prologue where
+  // control flow is quad-uniform, so that a texture fetch inside translated
+  // guest control flow can use well-defined derivatives (ac6_fix_water_line).
+  // UINT32_MAX when unused; hoisted_gradient_interpolator_ is the interpolator
+  // (and guest register) index they belong to.
+  static constexpr uint64_t kAc6WaterLineShaderHash =
+      UINT64_C(0x35A80CB48A481624);
+  static constexpr uint32_t kAc6WaterLineInterpolator = 4;
+  uint32_t system_temp_hoisted_grad_h_;
+  uint32_t system_temp_hoisted_grad_v_;
+  uint32_t hoisted_gradient_interpolator_;
 
   // Memory export temporary registers are allocated if the shader writes any
   // eM# (current_shader().memexport_eM_written() != 0).

@@ -166,6 +166,10 @@ void DxbcShaderTranslator::Reset() {
   in_position_used_ = 0;
   in_front_face_used_ = false;
 
+  system_temp_hoisted_grad_h_ = UINT32_MAX;
+  system_temp_hoisted_grad_v_ = UINT32_MAX;
+  hoisted_gradient_interpolator_ = UINT32_MAX;
+
   system_temp_count_current_ = 0;
   system_temp_count_max_ = 0;
 
@@ -715,14 +719,28 @@ void DxbcShaderTranslator::StartPixelShader() {
     if (i == param_gen_interpolator) {
       continue;
     }
+    bool interpolator_present = i < xenos::kMaxInterpolators &&
+                                (interpolator_mask & (UINT32_C(1) << i));
+    dxbc::Src interpolator_src(
+        interpolator_present
+            ? dxbc::Src::V1D(
+                  in_reg_ps_interpolators_ +
+                  xe::bit_count(interpolator_mask & ((UINT32_C(1) << i) - 1)))
+            : dxbc::Src::LF(0.0f));
     a_.OpMov(uses_register_dynamic_addressing ? dxbc::Dest::X(0, i)
                                               : dxbc::Dest::R(i),
-             (i < xenos::kMaxInterpolators &&
-              (interpolator_mask & (UINT32_C(1) << i)))
-                 ? dxbc::Src::V1D(in_reg_ps_interpolators_ +
-                                  xe::bit_count(interpolator_mask &
-                                                ((UINT32_C(1) << i) - 1)))
-                 : dxbc::Src::LF(0.0f));
+             interpolator_src);
+    // Hoisted gradients (ac6_fix_water_line): take this interpolator's
+    // derivatives here, in the prologue, where every pixel of the quad is
+    // running, so a fetch inside translated guest control flow can use a
+    // well-defined value instead of an undefined one computed at the fetch.
+    if (interpolator_present && i == hoisted_gradient_interpolator_ &&
+        system_temp_hoisted_grad_h_ != UINT32_MAX) {
+      a_.OpDerivRTXCoarse(dxbc::Dest::R(system_temp_hoisted_grad_h_),
+                          interpolator_src);
+      a_.OpDerivRTYCoarse(dxbc::Dest::R(system_temp_hoisted_grad_v_),
+                          interpolator_src);
+    }
   }
 
   // Write the pixel parameters to the specified interpolator register
@@ -989,6 +1007,16 @@ void DxbcShaderTranslator::StartTranslation() {
         system_temps_color_[i] = PushSystemTemp(0b1111);
       }
     }
+    // Registers for the hoisted gradients of one interpolator - see
+    // ac6_fix_water_line. They have to live across the whole guest program,
+    // because the fetch that consumes them is inside its control flow.
+    if (cvars::ac6_fix_water_line && !is_depth_only_pixel_shader_ &&
+        current_shader().ucode_data_hash() == kAc6WaterLineShaderHash &&
+        kAc6WaterLineInterpolator < xenos::kMaxInterpolators) {
+      hoisted_gradient_interpolator_ = kAc6WaterLineInterpolator;
+      system_temp_hoisted_grad_h_ = PushSystemTemp();
+      system_temp_hoisted_grad_v_ = PushSystemTemp();
+    }
   }
 
   // Allocate temporary registers for memexport.
@@ -1151,6 +1179,28 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
     }
   }
 
+  // Ace Combat 6 sun flare rectangle (ac6_flare_drop_quad2, from AC6Recomp):
+  // this vertex shader emits two billboards per flare draw - vertices 0 to 3
+  // are the visible glow, 4 to 7 a huge malformed quad (corners far off
+  // screen, garbage texture coordinates) that is invisible on the console but
+  // shows up here as a faint bright-edged rectangle. Cull it by making the
+  // position of vertices 4+ NaN, like with the vertex kill above.
+  if (cvars::ac6_flare_drop_quad2 && register_count() &&
+      current_shader().ucode_data_hash() == UINT64_C(0xADF9AFC4C10921B9) &&
+      GetDxbcShaderModification().vertex.host_vertex_shader_type ==
+          Shader::HostVertexShaderType::kVertex) {
+    uint32_t flare_drop_temp = PushSystemTemp();
+    a_.OpUGE(dxbc::Dest::R(flare_drop_temp, 0b0001),
+             dxbc::Src::V1D(kInRegisterVSVertexIndex, dxbc::Src::kXXXX),
+             dxbc::Src::LU(4));
+    a_.OpMovC(dxbc::Dest::R(system_temp_position_),
+              dxbc::Src::R(flare_drop_temp, dxbc::Src::kXXXX),
+              dxbc::Src::LF(std::nanf("")),
+              dxbc::Src::R(system_temp_position_));
+    // Release flare_drop_temp.
+    PopSystemTemp();
+  }
+
   // Write the position to the output.
   a_.OpMov(dxbc::Dest::O(out_reg_vs_position_),
            dxbc::Src::R(system_temp_position_));
@@ -1220,6 +1270,14 @@ void DxbcShaderTranslator::CompleteShaderCode() {
     // system_temp_point_size_edge_flag_kill_vertex_.
     PopSystemTemp(2);
   } else if (is_pixel_shader()) {
+    if (system_temp_hoisted_grad_h_ != UINT32_MAX) {
+      // Release system_temp_hoisted_grad_v_ and system_temp_hoisted_grad_h_
+      // (pushed after system_temps_color_).
+      PopSystemTemp(2);
+      system_temp_hoisted_grad_h_ = UINT32_MAX;
+      system_temp_hoisted_grad_v_ = UINT32_MAX;
+      hoisted_gradient_interpolator_ = UINT32_MAX;
+    }
     // Release system_temps_color_.
     uint32_t shader_writes_color_targets =
         current_shader().writes_color_targets();

@@ -25,8 +25,12 @@
 
 #include "xenia/kernel/ac6_patches.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstring>
+#include <limits>
+#include <mutex>
 
 #include "xenia/base/byte_order.h"
 #include "xenia/base/cvar.h"
@@ -41,6 +45,8 @@
 
 DECLARE_bool(ac6_fullres_effects);
 DECLARE_bool(ac6_dynamic_vblank);
+DECLARE_bool(ac6_effect_mode_fix);
+DECLARE_bool(ac6_cutscene_resync);
 
 namespace xe {
 namespace kernel {
@@ -62,13 +68,16 @@ enum class SiteKind {
   kPtrViewObject2Stub,
   kPtrCinematicDdStub,
   kPtrCinematicEmStub,
+  kPtrEffectDispatchStub,
 };
 
 enum class Feature {
   // ac6_fullres_effects.
   kFullresEffects,
-  // ac6_dynamic_vblank.
-  kDynamicVblank,
+  // ac6_dynamic_vblank or ac6_cutscene_resync.
+  kCinematic,
+  // ac6_effect_mode_fix.
+  kEffectMode,
 };
 
 struct Site {
@@ -90,7 +99,16 @@ struct GameVersion {
   // CX360DemoManagerEM), which only run while a cutscene plays.
   uint32_t cinematic_dd;
   uint32_t cinematic_em;
-  // Free (zero) space after the code section for the three stubs, 8 bytes
+  // The worker pool Submit(tag, thread, job, arg), the effect managers' job
+  // dispatcher (virtual table slot +4), and its update targets.
+  uint32_t effect_submit;
+  uint32_t effect_dispatch;
+  uint32_t effect_update_0;
+  uint32_t effect_update_1;
+  // The main code section, scanned for the calls to effect_submit.
+  uint32_t text_start;
+  uint32_t text_end;
+  // Free (zero) space after the BINK code section for the stubs, 8 bytes
   // each.
   uint32_t stubs;
   const Site* sites;
@@ -132,9 +150,19 @@ constexpr Site kTitleUpdateSites[] = {
     {0x82086620, 0x82351340, 0, SiteKind::kPtrViewObject2Stub},
     // Cutscene manager virtual tables.
     {0x82063010, 0x82184840, 0, SiteKind::kPtrCinematicDdStub,
-     Feature::kDynamicVblank},
+     Feature::kCinematic},
     {0x82063168, 0x82185AE8, 0, SiteKind::kPtrCinematicEmStub,
-     Feature::kDynamicVblank},
+     Feature::kCinematic},
+    // Effect job submit (mflr r12) and dispatcher (mode word offset, update
+    // calls), and the dispatcher slots of the two effect manager classes.
+    {0x821D5548, 0x7D8802A6, 0, SiteKind::kVerify},
+    {0x822B5904, 0x616B1E84, 0, SiteKind::kVerify},
+    {0x822B5944, 0x4BFFD5AD, 0, SiteKind::kVerify},
+    {0x822B595C, 0x4BFFFB6D, 0, SiteKind::kVerify},
+    {0x82057CC0, 0x822B58F0, 0, SiteKind::kPtrEffectDispatchStub,
+     Feature::kEffectMode},
+    {0x82058380, 0x822B58F0, 0, SiteKind::kPtrEffectDispatchStub,
+     Feature::kEffectMode},
 };
 
 constexpr Site kDiscSites[] = {
@@ -162,26 +190,41 @@ constexpr Site kDiscSites[] = {
     {0x82086398, 0x8234E908, 0, SiteKind::kPtrViewObject1Stub},
     {0x820863A0, 0x8234E9A0, 0, SiteKind::kPtrViewObject2Stub},
     {0x82062F50, 0x82184460, 0, SiteKind::kPtrCinematicDdStub,
-     Feature::kDynamicVblank},
+     Feature::kCinematic},
     {0x820630A8, 0x821856F8, 0, SiteKind::kPtrCinematicEmStub,
-     Feature::kDynamicVblank},
+     Feature::kCinematic},
+    {0x821D4A78, 0x7D8802A6, 0, SiteKind::kVerify},
+    {0x822B325C, 0x616B1E84, 0, SiteKind::kVerify},
+    {0x822B329C, 0x4BFFD5AD, 0, SiteKind::kVerify},
+    {0x822B32B4, 0x4BFFFB6D, 0, SiteKind::kVerify},
+    {0x82057BE0, 0x822B3248, 0, SiteKind::kPtrEffectDispatchStub,
+     Feature::kEffectMode},
+    {0x820582A0, 0x822B3248, 0, SiteKind::kPtrEffectDispatchStub,
+     Feature::kEffectMode},
 };
 
 constexpr GameVersion kGameVersions[] = {
     {"title update", 0x821DDB08, 0x823512A8, 0x82351340, 0x82184840, 0x82185AE8,
-     0x823D9BD0, kTitleUpdateSites, sizeof(kTitleUpdateSites) / sizeof(Site)},
+     0x821D5548, 0x822B58F0, 0x822B54C8, 0x822B2EF0, 0x82090000, 0x823D9BCC,
+     0x823EA400, kTitleUpdateSites, sizeof(kTitleUpdateSites) / sizeof(Site)},
     {"disc", 0x821DD028, 0x8234E908, 0x8234E9A0, 0x82184460, 0x821856F8,
-     0x823D0C70, kDiscSites, sizeof(kDiscSites) / sizeof(Site)},
+     0x821D4A78, 0x822B3248, 0x822B2E20, 0x822B0848, 0x82090000, 0x823D0C6C,
+     0x823E1600, kDiscSites, sizeof(kDiscSites) / sizeof(Site)},
 };
 
 constexpr uint32_t kStubSize = 8;
-constexpr uint32_t kStubCount = 5;
+constexpr uint32_t kStubCount = 7;
 
 std::atomic<uint32_t> g_set_viewport{0};
 std::atomic<uint32_t> g_view_object_1{0};
 std::atomic<uint32_t> g_view_object_2{0};
 std::atomic<uint32_t> g_cinematic_dd{0};
 std::atomic<uint32_t> g_cinematic_em{0};
+std::atomic<uint32_t> g_effect_submit{0};
+std::atomic<uint32_t> g_effect_dispatch{0};
+std::atomic<uint32_t> g_effect_update_0{0};
+std::atomic<uint32_t> g_effect_update_1{0};
+std::atomic<uint32_t> g_effect_dispatch_stub{0};
 
 #define AC6_FX_LOG_ONCE(...)                 \
   do {                                       \
@@ -300,18 +343,171 @@ void ViewObject2Hook(cpu::ppc::PPCContext* ppc_context,
   CallOriginal(ppc_context, kernel_state, g_view_object_2.load());
 }
 
-// An in-engine cutscene ticked this frame - keep the native vblank rate while
-// it plays (ac6_dynamic_vblank), so it doesn't run too fast.
+// ac6_cutscene_resync (from AC6Recomp): the in-engine cutscene sequencers
+// tick their timeline once per rendered frame, while the audio plays in real
+// time, so a long frame puts the picture permanently behind the sound. Per
+// frame, compare the ticks issued with the ticks the elapsed real time (which
+// the audio follows) calls for at the native 30 per second, and while 2 or
+// more are missing, run up to 3 extra ticks - a bounded frame skip.
+constexpr int64_t kCutsceneSessionResetMs = 1500;
+constexpr int64_t kCutsceneMaxExtraTicks = 3;
+
+struct CutsceneSession {
+  uint32_t function = 0;
+  int64_t start_ms = 0;
+  int64_t last_exec_ms = std::numeric_limits<int64_t>::min();
+  int64_t ticks_issued = 0;
+};
+// Only used on the game thread.
+CutsceneSession g_cutscene_session;
+
+void CinematicHook(cpu::ppc::PPCContext* ppc_context, KernelState* kernel_state,
+                   uint32_t function) {
+  gpu::ac6::NotifyCinematicTick();
+  if (!cvars::ac6_cutscene_resync) {
+    CallOriginal(ppc_context, kernel_state, function);
+    return;
+  }
+  int64_t now_ms = gpu::ac6::NowMs();
+  CutsceneSession& session = g_cutscene_session;
+  if (session.function != function ||
+      session.last_exec_ms == std::numeric_limits<int64_t>::min() ||
+      now_ms - session.last_exec_ms > kCutsceneSessionResetMs) {
+    session = CutsceneSession();
+    session.function = function;
+    session.start_ms = now_ms;
+  }
+  session.last_exec_ms = now_ms;
+  // The arguments, for re-issuing the call.
+  uint64_t saved_r[32];
+  double saved_f[32];
+  std::memcpy(saved_r, ppc_context->r, sizeof(saved_r));
+  std::memcpy(saved_f, ppc_context->f, sizeof(saved_f));
+  CallOriginal(ppc_context, kernel_state, function);
+  ++session.ticks_issued;
+  // The first tick of the session corresponds to its start.
+  int64_t expected = 1 + (now_ms - session.start_ms) * 30 / 1000;
+  int64_t deficit = expected - session.ticks_issued;
+  if (deficit >= 2) {
+    int64_t extras = std::min(deficit, kCutsceneMaxExtraTicks);
+    for (int64_t i = 0; i < extras; ++i) {
+      std::memcpy(ppc_context->r, saved_r, sizeof(saved_r));
+      std::memcpy(ppc_context->f, saved_f, sizeof(saved_f));
+      CallOriginal(ppc_context, kernel_state, function);
+      ++session.ticks_issued;
+    }
+    AC6_FX_LOG_ONCE("AC6 cutscene resync: caught up the cutscene timeline");
+  }
+}
+
 void CinematicDdHook(cpu::ppc::PPCContext* ppc_context,
                      KernelState* kernel_state) {
-  gpu::ac6::NotifyCinematicTick();
-  CallOriginal(ppc_context, kernel_state, g_cinematic_dd.load());
+  CinematicHook(ppc_context, kernel_state, g_cinematic_dd.load());
 }
 
 void CinematicEmHook(cpu::ppc::PPCContext* ppc_context,
                      KernelState* kernel_state) {
-  gpu::ac6::NotifyCinematicTick();
-  CallOriginal(ppc_context, kernel_state, g_cinematic_em.load());
+  CinematicHook(ppc_context, kernel_state, g_cinematic_em.load());
+}
+
+// ac6_effect_mode_fix (from AC6Recomp): the effect update and draw are two
+// jobs on the game's worker pool, both dispatched through the same virtual
+// method and told apart only by a mode word shared by both, at
+// [manager + 0xA1E84], which the submitter writes right before submitting.
+// The console's fixed core assignment kept the two jobs apart; here, a host
+// stall can let the second write land before the first job reads it, both
+// jobs draw, the update is skipped, and the effects and clouds are drawn
+// twice for a frame. Snapshot the mode at submit time, and dispatch from the
+// snapshot, matched by the (job, argument) pair.
+constexpr uint32_t kEffectModeOffset = 0xA1E84;
+
+struct EffectModeEntry {
+  uint32_t job = 0;
+  uint32_t arg = 0;
+  uint32_t mode = 0;
+  bool used = true;
+};
+
+std::mutex g_effect_mode_mutex;
+EffectModeEntry g_effect_modes[16];
+uint32_t g_effect_mode_next = 0;
+
+bool IsEffectManagerJob(Memory* memory, uint32_t job) {
+  if (job < 0x82000000u || job >= 0xC0000000u) {
+    return false;
+  }
+  uint32_t vtable = LoadGuestU32(memory, job);
+  if (vtable < 0x82000000u || vtable >= 0x82A00000u) {
+    return false;
+  }
+  uint32_t dispatch = LoadGuestU32(memory, vtable + 4);
+  return dispatch == g_effect_dispatch.load() ||
+         dispatch == g_effect_dispatch_stub.load();
+}
+
+// Worker pool Submit(tag = r3, thread = r4, job = r5, arg = r6).
+void EffectSubmitHook(cpu::ppc::PPCContext* ppc_context,
+                      KernelState* kernel_state) {
+  Memory* memory = kernel_state->memory();
+  uint32_t job = uint32_t(ppc_context->r[5]);
+  if (IsEffectManagerJob(memory, job)) {
+    uint32_t mode = LoadGuestU32(memory, job + kEffectModeOffset);
+    std::lock_guard<std::mutex> lock(g_effect_mode_mutex);
+    EffectModeEntry& entry = g_effect_modes[g_effect_mode_next];
+    entry.job = job;
+    entry.arg = uint32_t(ppc_context->r[6]);
+    entry.mode = mode;
+    entry.used = false;
+    g_effect_mode_next = (g_effect_mode_next + 1) & 15;
+  }
+  CallOriginal(ppc_context, kernel_state, g_effect_submit.load());
+}
+
+// Effect manager vtable[+4](this = r3, arg = r4, which is also the time step
+// as a float).
+void EffectDispatchHook(cpu::ppc::PPCContext* ppc_context,
+                        KernelState* kernel_state) {
+  Memory* memory = kernel_state->memory();
+  uint32_t self = uint32_t(ppc_context->r[3]);
+  uint32_t arg = uint32_t(ppc_context->r[4]);
+  bool found = false;
+  uint32_t mode = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_effect_mode_mutex);
+    // Newest first, so a repeated (job, arg) resolves to the latest submit.
+    for (uint32_t i = 0; i < 16 && !found; ++i) {
+      EffectModeEntry& entry =
+          g_effect_modes[(g_effect_mode_next - 1 - i) & 15];
+      if (!entry.used && entry.job == self && entry.arg == arg) {
+        mode = entry.mode;
+        entry.used = true;
+        found = true;
+      }
+    }
+  }
+  if (!found) {
+    CallOriginal(ppc_context, kernel_state, g_effect_dispatch.load());
+    return;
+  }
+  AC6_FX_LOG_ONCE(
+      "AC6 effect mode fix: dispatching effect jobs from the submitted mode");
+  if (mode >= 3) {
+    // The original returns without dispatching.
+    return;
+  }
+  if (mode == 2) {
+    // Draw: vtable[+0x100](this, arg).
+    uint32_t vtable = LoadGuestU32(memory, self);
+    CallOriginal(ppc_context, kernel_state,
+                 LoadGuestU32(memory, vtable + 0x100));
+    return;
+  }
+  // Update: f1 = the time step.
+  float time_step;
+  std::memcpy(&time_step, &arg, sizeof(time_step));
+  ppc_context->f[1] = double(time_step);
+  CallOriginal(ppc_context, kernel_state,
+               mode == 0 ? g_effect_update_0.load() : g_effect_update_1.load());
 }
 
 uint32_t EncodeBl(uint32_t from, uint32_t to) {
@@ -340,9 +536,10 @@ bool InstallStub(Memory* memory, cpu::XexModule* xex_module, uint32_t address,
 void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
                      cpu::XexModule* xex_module) {
   bool fullres_effects = cvars::ac6_fullres_effects;
-  bool dynamic_vblank = cvars::ac6_dynamic_vblank;
-  if ((!fullres_effects && !dynamic_vblank) || title_id != kAc6TitleId ||
-      !xex_module) {
+  bool cinematic = cvars::ac6_dynamic_vblank || cvars::ac6_cutscene_resync;
+  bool effect_mode = cvars::ac6_effect_mode_fix;
+  if ((!fullres_effects && !cinematic && !effect_mode) ||
+      title_id != kAc6TitleId || !xex_module) {
     return;
   }
   Memory* memory = kernel_state->memory();
@@ -372,11 +569,18 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
   g_view_object_2 = version->view_object_2;
   g_cinematic_dd = version->cinematic_dd;
   g_cinematic_em = version->cinematic_em;
+  g_effect_submit = version->effect_submit;
+  g_effect_dispatch = version->effect_dispatch;
+  g_effect_update_0 = version->effect_update_0;
+  g_effect_update_1 = version->effect_update_1;
   uint32_t viewport_stub = version->stubs;
   uint32_t view_object_1_stub = version->stubs + kStubSize;
   uint32_t view_object_2_stub = version->stubs + kStubSize * 2;
   uint32_t cinematic_dd_stub = version->stubs + kStubSize * 3;
   uint32_t cinematic_em_stub = version->stubs + kStubSize * 4;
+  uint32_t effect_submit_stub = version->stubs + kStubSize * 5;
+  uint32_t effect_dispatch_stub = version->stubs + kStubSize * 6;
+  g_effect_dispatch_stub = effect_dispatch_stub;
   bool stubs_installed = true;
   if (fullres_effects) {
     stubs_installed =
@@ -385,7 +589,14 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
         InstallStub(memory, xex_module, view_object_1_stub, ViewObject1Hook) &&
         InstallStub(memory, xex_module, view_object_2_stub, ViewObject2Hook);
   }
-  if (dynamic_vblank) {
+  if (effect_mode) {
+    stubs_installed =
+        stubs_installed &&
+        InstallStub(memory, xex_module, effect_submit_stub, EffectSubmitHook) &&
+        InstallStub(memory, xex_module, effect_dispatch_stub,
+                    EffectDispatchHook);
+  }
+  if (cinematic) {
     stubs_installed =
         stubs_installed &&
         InstallStub(memory, xex_module, cinematic_dd_stub, CinematicDdHook) &&
@@ -401,8 +612,18 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
 
   for (size_t i = 0; i < version->site_count; ++i) {
     const Site& site = version->sites[i];
-    bool enabled = site.feature == Feature::kFullresEffects ? fullres_effects
-                                                            : dynamic_vblank;
+    bool enabled = false;
+    switch (site.feature) {
+      case Feature::kFullresEffects:
+        enabled = fullres_effects;
+        break;
+      case Feature::kCinematic:
+        enabled = cinematic;
+        break;
+      case Feature::kEffectMode:
+        enabled = effect_mode;
+        break;
+    }
     if (!enabled) {
       continue;
     }
@@ -432,12 +653,29 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
       case SiteKind::kPtrCinematicEmStub:
         PatchGuestU32(memory, site.address, cinematic_em_stub);
         break;
+      case SiteKind::kPtrEffectDispatchStub:
+        PatchGuestU32(memory, site.address, effect_dispatch_stub);
+        break;
     }
+  }
+  if (effect_mode) {
+    // Redirect every call to the worker pool Submit.
+    uint32_t submit_calls = 0;
+    for (uint32_t address = version->text_start; address < version->text_end;
+         address += 4) {
+      if (LoadGuestU32(memory, address) ==
+          EncodeBl(address, version->effect_submit)) {
+        PatchGuestU32(memory, address, EncodeBl(address, effect_submit_stub));
+        ++submit_calls;
+      }
+    }
+    XELOGI("AC6 effect mode fix: {} worker pool submit calls hooked",
+           submit_calls);
   }
   XELOGI(
       "AC6 patches: applied to the {} executable (full-res effects: {}, "
-      "dynamic vblank: {})",
-      version->name, fullres_effects, dynamic_vblank);
+      "cutscene hooks: {}, effect mode fix: {})",
+      version->name, fullres_effects, cinematic, effect_mode);
 }
 
 }  // namespace kernel
