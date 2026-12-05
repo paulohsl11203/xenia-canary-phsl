@@ -70,6 +70,7 @@ enum class SiteKind {
   kPtrCinematicDdStub,
   kPtrCinematicEmStub,
   kPtrEffectDispatchStub,
+  kPtrStartUpUpdateStub,
 };
 
 enum class Feature {
@@ -108,6 +109,9 @@ struct GameVersion {
   uint32_t effect_dispatch;
   uint32_t effect_update_0;
   uint32_t effect_update_1;
+  // The update (virtual table slot +0x10) shared by the layout-driven mode
+  // tasks, used by CModeTaskStartUp for the boot logos.
+  uint32_t startup_update;
   // The main code section, scanned for the calls to effect_submit.
   uint32_t text_start;
   uint32_t text_end;
@@ -169,6 +173,10 @@ constexpr Site kTitleUpdateSites[] = {
     // ac6_skip_intro: CModeTaskStartUp hands over to the title screen
     // creator instead of the opening movie one (lwz r11,0x1AD8 -> 0x1AE4).
     {0x821B6058, 0x816B1AD8, 0x816B1AE4, SiteKind::kWord, Feature::kSkipIntro},
+    // ac6_skip_intro: CModeTaskStartUp's update (virtual table slot +0x10),
+    // to cut the boot logos short.
+    {0x82065534, 0x821B1188, 0, SiteKind::kPtrStartUpUpdateStub,
+     Feature::kSkipIntro},
 };
 
 constexpr Site kDiscSites[] = {
@@ -208,19 +216,22 @@ constexpr Site kDiscSites[] = {
     {0x820582A0, 0x822B3248, 0, SiteKind::kPtrEffectDispatchStub,
      Feature::kEffectMode},
     {0x821B55F0, 0x816B1A78, 0x816B1A84, SiteKind::kWord, Feature::kSkipIntro},
+    {0x82065454, 0x82197018, 0, SiteKind::kPtrStartUpUpdateStub,
+     Feature::kSkipIntro},
 };
 
 constexpr GameVersion kGameVersions[] = {
     {"title update", 0x821DDB08, 0x823512A8, 0x82351340, 0x82184840, 0x82185AE8,
-     0x821D5548, 0x822B58F0, 0x822B54C8, 0x822B2EF0, 0x82090000, 0x823D9BCC,
-     0x823EA400, kTitleUpdateSites, sizeof(kTitleUpdateSites) / sizeof(Site)},
+     0x821D5548, 0x822B58F0, 0x822B54C8, 0x822B2EF0, 0x821B1188, 0x82090000,
+     0x823D9BCC, 0x823EA400, kTitleUpdateSites,
+     sizeof(kTitleUpdateSites) / sizeof(Site)},
     {"disc", 0x821DD028, 0x8234E908, 0x8234E9A0, 0x82184460, 0x821856F8,
-     0x821D4A78, 0x822B3248, 0x822B2E20, 0x822B0848, 0x82090000, 0x823D0C6C,
-     0x823E1600, kDiscSites, sizeof(kDiscSites) / sizeof(Site)},
+     0x821D4A78, 0x822B3248, 0x822B2E20, 0x822B0848, 0x82197018, 0x82090000,
+     0x823D0C6C, 0x823E1600, kDiscSites, sizeof(kDiscSites) / sizeof(Site)},
 };
 
 constexpr uint32_t kStubSize = 8;
-constexpr uint32_t kStubCount = 7;
+constexpr uint32_t kStubCount = 8;
 
 std::atomic<uint32_t> g_set_viewport{0};
 std::atomic<uint32_t> g_view_object_1{0};
@@ -232,6 +243,7 @@ std::atomic<uint32_t> g_effect_dispatch{0};
 std::atomic<uint32_t> g_effect_update_0{0};
 std::atomic<uint32_t> g_effect_update_1{0};
 std::atomic<uint32_t> g_effect_dispatch_stub{0};
+std::atomic<uint32_t> g_startup_update{0};
 
 #define AC6_FX_LOG_ONCE(...)                 \
   do {                                       \
@@ -417,6 +429,23 @@ void CinematicEmHook(cpu::ppc::PPCContext* ppc_context,
   CinematicHook(ppc_context, kernel_state, g_cinematic_em.load());
 }
 
+// ac6_skip_intro: CModeTaskStartUp's update. Its state (task + 0xC) goes 0
+// (waiting for the boot data to load, then starting the logo layout) -> 1
+// (playing the logos) -> 2 (a 3-frame countdown, then the switch to the next
+// mode, which the task's Enter has already chosen). Once the logos have run
+// for one frame, jump straight to state 2.
+void StartUpUpdateHook(cpu::ppc::PPCContext* ppc_context,
+                       KernelState* kernel_state) {
+  Memory* memory = kernel_state->memory();
+  uint32_t task = uint32_t(ppc_context->r[3]);
+  uint32_t state_before = task ? LoadGuestU32(memory, task + 0xC) : 0;
+  CallOriginal(ppc_context, kernel_state, g_startup_update.load());
+  if (task && state_before == 1 && LoadGuestU32(memory, task + 0xC) == 1) {
+    StoreGuestU32(memory, task + 0xC, 2);
+    AC6_FX_LOG_ONCE("ac6_skip_intro: skipped the boot logos");
+  }
+}
+
 // ac6_effect_mode_fix (from AC6Recomp): the effect update and draw are two
 // jobs on the game's worker pool, both dispatched through the same virtual
 // method and told apart only by a mode word shared by both, at
@@ -581,6 +610,7 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
   g_effect_dispatch = version->effect_dispatch;
   g_effect_update_0 = version->effect_update_0;
   g_effect_update_1 = version->effect_update_1;
+  g_startup_update = version->startup_update;
   uint32_t viewport_stub = version->stubs;
   uint32_t view_object_1_stub = version->stubs + kStubSize;
   uint32_t view_object_2_stub = version->stubs + kStubSize * 2;
@@ -588,6 +618,7 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
   uint32_t cinematic_em_stub = version->stubs + kStubSize * 4;
   uint32_t effect_submit_stub = version->stubs + kStubSize * 5;
   uint32_t effect_dispatch_stub = version->stubs + kStubSize * 6;
+  uint32_t startup_update_stub = version->stubs + kStubSize * 7;
   g_effect_dispatch_stub = effect_dispatch_stub;
   bool stubs_installed = true;
   if (fullres_effects) {
@@ -603,6 +634,11 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
         InstallStub(memory, xex_module, effect_submit_stub, EffectSubmitHook) &&
         InstallStub(memory, xex_module, effect_dispatch_stub,
                     EffectDispatchHook);
+  }
+  if (skip_intro) {
+    stubs_installed =
+        stubs_installed &&
+        InstallStub(memory, xex_module, startup_update_stub, StartUpUpdateHook);
   }
   if (cinematic) {
     stubs_installed =
@@ -667,6 +703,9 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
       case SiteKind::kPtrEffectDispatchStub:
         PatchGuestU32(memory, site.address, effect_dispatch_stub);
         break;
+      case SiteKind::kPtrStartUpUpdateStub:
+        PatchGuestU32(memory, site.address, startup_update_stub);
+        break;
     }
   }
   if (effect_mode) {
@@ -685,8 +724,8 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
   }
   XELOGI(
       "AC6 patches: applied to the {} executable (full-res effects: {}, "
-      "cutscene hooks: {}, effect mode fix: {})",
-      version->name, fullres_effects, cinematic, effect_mode);
+      "cutscene hooks: {}, effect mode fix: {}, skip intro: {})",
+      version->name, fullres_effects, cinematic, effect_mode, skip_intro);
 }
 
 }  // namespace kernel
