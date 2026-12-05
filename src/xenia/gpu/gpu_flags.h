@@ -84,6 +84,7 @@ DECLARE_bool(ac6_flare_drop_quad2);
 DECLARE_bool(ac6_effect_mode_fix);
 
 DECLARE_bool(ac6_cutscene_resync);
+DECLARE_bool(ac6_skip_intro);
 
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
 

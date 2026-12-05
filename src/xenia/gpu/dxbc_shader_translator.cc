@@ -9,12 +9,14 @@
 
 #include "xenia/gpu/dxbc_shader_translator.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "third_party/dxbc/DXBCChecksum.h"
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/dxbc_shader.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -1016,6 +1018,10 @@ void DxbcShaderTranslator::StartTranslation() {
       hoisted_gradient_interpolator_ = kAc6WaterLineInterpolator;
       system_temp_hoisted_grad_h_ = PushSystemTemp();
       system_temp_hoisted_grad_v_ = PushSystemTemp();
+      static std::atomic<bool> water_line_shader_logged{false};
+      if (!water_line_shader_logged.exchange(true)) {
+        XELOGI("ac6_fix_water_line: water pixel shader found");
+      }
     }
   }
 

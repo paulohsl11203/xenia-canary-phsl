@@ -239,3 +239,9 @@ DEFINE_bool(ac6_cutscene_resync, false,
             "after a hitch, by letting the cutscene timeline catch up (a "
             "bounded frame skip, from AC6Recomp). Experimental.",
             "GPU");
+DEFINE_bool(ac6_skip_intro, false,
+            "Ace Combat 6: after the logos, go straight to the \"Press "
+            "Start\" title screen instead of playing the opening movie. The "
+            "movie still plays if the title screen is left idle. "
+            "Experimental.",
+            "GPU");

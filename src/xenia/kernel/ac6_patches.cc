@@ -47,6 +47,7 @@ DECLARE_bool(ac6_fullres_effects);
 DECLARE_bool(ac6_dynamic_vblank);
 DECLARE_bool(ac6_effect_mode_fix);
 DECLARE_bool(ac6_cutscene_resync);
+DECLARE_bool(ac6_skip_intro);
 
 namespace xe {
 namespace kernel {
@@ -78,6 +79,8 @@ enum class Feature {
   kCinematic,
   // ac6_effect_mode_fix.
   kEffectMode,
+  // ac6_skip_intro.
+  kSkipIntro,
 };
 
 struct Site {
@@ -163,6 +166,9 @@ constexpr Site kTitleUpdateSites[] = {
      Feature::kEffectMode},
     {0x82058380, 0x822B58F0, 0, SiteKind::kPtrEffectDispatchStub,
      Feature::kEffectMode},
+    // ac6_skip_intro: CModeTaskStartUp hands over to the title screen
+    // creator instead of the opening movie one (lwz r11,0x1AD8 -> 0x1AE4).
+    {0x821B6058, 0x816B1AD8, 0x816B1AE4, SiteKind::kWord, Feature::kSkipIntro},
 };
 
 constexpr Site kDiscSites[] = {
@@ -201,6 +207,7 @@ constexpr Site kDiscSites[] = {
      Feature::kEffectMode},
     {0x820582A0, 0x822B3248, 0, SiteKind::kPtrEffectDispatchStub,
      Feature::kEffectMode},
+    {0x821B55F0, 0x816B1A78, 0x816B1A84, SiteKind::kWord, Feature::kSkipIntro},
 };
 
 constexpr GameVersion kGameVersions[] = {
@@ -538,7 +545,8 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
   bool fullres_effects = cvars::ac6_fullres_effects;
   bool cinematic = cvars::ac6_dynamic_vblank || cvars::ac6_cutscene_resync;
   bool effect_mode = cvars::ac6_effect_mode_fix;
-  if ((!fullres_effects && !cinematic && !effect_mode) ||
+  bool skip_intro = cvars::ac6_skip_intro;
+  if ((!fullres_effects && !cinematic && !effect_mode && !skip_intro) ||
       title_id != kAc6TitleId || !xex_module) {
     return;
   }
@@ -622,6 +630,9 @@ void ApplyAc6Patches(KernelState* kernel_state, uint32_t title_id,
         break;
       case Feature::kEffectMode:
         enabled = effect_mode;
+        break;
+      case Feature::kSkipIntro:
+        enabled = skip_intro;
         break;
     }
     if (!enabled) {

@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -15,6 +16,7 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string.h"
 #include "xenia/gpu/dxbc_shader_translator.h"
@@ -2152,8 +2154,19 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
             // use the gradients taken in the prologue, swizzled the way the
             // coordinate operand is.
             for (uint32_t i = 0; i < grad_component_count; ++i) {
-              uint32_t component = uint32_t(instr.operands[0].GetComponent(i)) -
-                                   uint32_t(SwizzleSource::kX);
+              SwizzleSource swizzle = instr.operands[0].GetComponent(i);
+              if (swizzle == SwizzleSource::k0 ||
+                  swizzle == SwizzleSource::k1) {
+                // A constant coordinate component doesn't change across the
+                // quad.
+                a_.OpMov(dxbc::Dest::R(grad_h_lod_temp, 1 << i),
+                         dxbc::Src::LF(0.0f));
+                a_.OpMov(dxbc::Dest::R(grad_v_temp, 1 << i),
+                         dxbc::Src::LF(0.0f));
+                continue;
+              }
+              uint32_t component =
+                  uint32_t(swizzle) - uint32_t(SwizzleSource::kX);
               a_.OpMov(
                   dxbc::Dest::R(grad_h_lod_temp, 1 << i),
                   dxbc::Src::R(system_temp_hoisted_grad_h_).Select(component));
@@ -2161,10 +2174,20 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
                   dxbc::Dest::R(grad_v_temp, 1 << i),
                   dxbc::Src::R(system_temp_hoisted_grad_v_).Select(component));
             }
+            // Same scaling as the regular path below: the horizontal gradient
+            // by the LOD bias with the horizontal exponent bias, the vertical
+            // one by the LOD bias with the vertical exponent bias.
             a_.OpMul(dxbc::Dest::R(grad_h_lod_temp, grad_mask),
                      dxbc::Src::R(grad_h_lod_temp), lod_src);
             a_.OpMul(dxbc::Dest::R(grad_v_temp, grad_mask),
-                     dxbc::Src::R(grad_v_temp), lod_src);
+                     dxbc::Src::R(grad_v_temp),
+                     dxbc::Src::R(grad_v_temp, dxbc::Src::kWWWW));
+            static std::atomic<bool> water_line_fetch_logged{false};
+            if (!water_line_fetch_logged.exchange(true)) {
+              XELOGI(
+                  "ac6_fix_water_line: hoisted gradients applied to a water "
+                  "texture fetch");
+            }
           } else {
             // Coarse is according to the Direct3D 11.3 specification.
             // For 1D textures, this computes gradients from the remapped
