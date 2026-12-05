@@ -204,10 +204,12 @@ DEFINE_bool(ac6_fullres_effects, false,
             "Requires a restart.",
             "GPU");
 DEFINE_bool(ac6_ground_fix, false,
-            "Ace Combat 6: fix the black triangles on the ground by nudging "
-            "vertex fetch indices (the old Canary ac6_ground_fix, kept by "
-            "AC6Recomp as vfetch_index_rounding_bias). Direct3D 12 only. Only "
-            "enable it for Ace Combat 6 - might cause issues in other titles.",
+            "Ace Combat 6: fix the black triangles on the ground the way "
+            "Canary did before August 2026 (and AC6Recomp does): nudge vertex "
+            "fetch indices, and use the host approximate reciprocal / "
+            "reciprocal square root without the scalar precision reduction "
+            "that replaced the nudge. Direct3D 12 only. Only enable it for "
+            "Ace Combat 6 - might cause issues in other titles.",
             "GPU");
 DEFINE_bool(ac6_dynamic_vblank, false,
             "Ace Combat 6: with framerate_limit above 60 (to run the game at "

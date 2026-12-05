@@ -1019,6 +1019,11 @@ class DxbcShaderTranslator : public ShaderTranslator {
       bool& predicate_written);
   // Reduces finite host approximations to a chosen mantissa width.
   // We still don't know the exact precision or rounding.
+  // 1 / value and 1 / sqrt(value), the way the ac6_ground_fix option needs.
+  void EmitReciprocal(const dxbc::Dest& dest, const dxbc::Src& value);
+  void EmitReciprocalSquareRoot(const dxbc::Dest& dest,
+                                const dxbc::Src& dest_src,
+                                const dxbc::Src& value);
   void ReduceFloatPrecision(const dxbc::Dest& dest, const dxbc::Src& value,
                             uint32_t mantissa_bits);
   void ProcessScalarAluOperation(

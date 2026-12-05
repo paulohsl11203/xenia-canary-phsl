@@ -651,9 +651,37 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
   PopSystemTemp(operand_temps);
 }
 
+void DxbcShaderTranslator::EmitReciprocal(const dxbc::Dest& dest,
+                                          const dxbc::Src& value) {
+  if (cvars::ac6_ground_fix) {
+    // The pre-August 2026 behavior the ac6_ground_fix vertex index nudge was
+    // made for: the host approximate reciprocal, without precision reduction.
+    a_.OpRcp(dest, value);
+    return;
+  }
+  a_.OpDiv(dest, dxbc::Src::LF(1.0f), value);
+}
+
+void DxbcShaderTranslator::EmitReciprocalSquareRoot(const dxbc::Dest& dest,
+                                                    const dxbc::Src& dest_src,
+                                                    const dxbc::Src& value) {
+  if (cvars::ac6_ground_fix) {
+    a_.OpRSq(dest, value);
+    return;
+  }
+  a_.OpSqRt(dest, value);
+  a_.OpDiv(dest, dxbc::Src::LF(1.0f), dest_src);
+}
+
 void DxbcShaderTranslator::ReduceFloatPrecision(const dxbc::Dest& dest,
                                                 const dxbc::Src& value,
                                                 uint32_t mantissa_bits) {
+  if (cvars::ac6_ground_fix) {
+    // ac6_ground_fix restores the previous handling of the scalar
+    // approximations (see EmitReciprocal).
+    a_.OpMov(dest, value);
+    return;
+  }
   // Round to nearest, with halfway values away from zero. We don't know the
   // actual midpoint behavior, this is the one 4E4D07D1 needs. Signed zero stays
   // signed. Denormals still follow the host float controls.
@@ -866,10 +894,9 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
     case AluScalarOpcode::kRcpc:
     case AluScalarOpcode::kRsqc: {
       if (instr.scalar_opcode == AluScalarOpcode::kRsqc) {
-        a_.OpSqRt(ps_dest, operand_0_a);
-        a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), ps_src);
+        EmitReciprocalSquareRoot(ps_dest, ps_src, operand_0_a);
       } else {
-        a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), operand_0_a);
+        EmitReciprocal(ps_dest, operand_0_a);
       }
       ReduceFloatPrecision(ps_dest, ps_src, 21);
       uint32_t is_infinity_temp = PushSystemTemp();
@@ -885,10 +912,9 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
     case AluScalarOpcode::kRcpf:
     case AluScalarOpcode::kRsqf: {
       if (instr.scalar_opcode == AluScalarOpcode::kRsqf) {
-        a_.OpSqRt(ps_dest, operand_0_a);
-        a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), ps_src);
+        EmitReciprocalSquareRoot(ps_dest, ps_src, operand_0_a);
       } else {
-        a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), operand_0_a);
+        EmitReciprocal(ps_dest, operand_0_a);
       }
       ReduceFloatPrecision(ps_dest, ps_src, 21);
       uint32_t is_not_infinity_temp = PushSystemTemp();
@@ -904,12 +930,11 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
       PopSystemTemp();
     } break;
     case AluScalarOpcode::kRcp:
-      a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), operand_0_a);
+      EmitReciprocal(ps_dest, operand_0_a);
       ReduceFloatPrecision(ps_dest, ps_src, 21);
       break;
     case AluScalarOpcode::kRsq:
-      a_.OpSqRt(ps_dest, operand_0_a);
-      a_.OpDiv(ps_dest, dxbc::Src::LF(1.0f), ps_src);
+      EmitReciprocalSquareRoot(ps_dest, ps_src, operand_0_a);
       ReduceFloatPrecision(ps_dest, ps_src, 21);
       break;
 
